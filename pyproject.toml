@@ -1,0 +1,10 @@
+[project]
+name = "sc"
+version = "0.1.0"
+description = "Convert books to SuperCollider ambient soundscapes"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+generate = "generate:main"

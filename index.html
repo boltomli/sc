@@ -1,0 +1,677 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Text to Sound</title>
+<style>
+  :root {
+    --bg: #0a0a12;
+    --surface: #12121e;
+    --border: #1e1e2e;
+    --text: #e0e0e8;
+    --text-dim: #6a6a7a;
+    --accent: #4a9eff;
+    --accent2: #ff6b9d;
+  }
+
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: 'SF Mono', 'Cascadia Code', 'Consolas', monospace;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 2rem 1rem;
+  }
+
+  h1 {
+    font-size: 1.2rem;
+    font-weight: 400;
+    letter-spacing: 0.15em;
+    text-transform: uppercase;
+    color: var(--text-dim);
+    margin-bottom: 2rem;
+  }
+
+  .container {
+    width: 100%;
+    max-width: 640px;
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+  }
+
+  textarea {
+    width: 100%;
+    height: 200px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    color: var(--text);
+    font-family: inherit;
+    font-size: 0.85rem;
+    line-height: 1.6;
+    padding: 1rem;
+    resize: vertical;
+    outline: none;
+    transition: border-color 0.2s;
+  }
+
+  textarea:focus { border-color: var(--accent); }
+  textarea::placeholder { color: var(--text-dim); }
+
+  .controls {
+    display: flex;
+    gap: 0.75rem;
+    align-items: center;
+  }
+
+  button {
+    background: var(--accent);
+    color: var(--bg);
+    border: none;
+    border-radius: 4px;
+    padding: 0.6rem 1.5rem;
+    font-family: inherit;
+    font-size: 0.8rem;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    cursor: pointer;
+    transition: opacity 0.2s;
+  }
+
+  button:hover { opacity: 0.85; }
+  button:disabled { opacity: 0.4; cursor: not-allowed; }
+
+  button.stop {
+    background: transparent;
+    border: 1px solid var(--border);
+    color: var(--text-dim);
+  }
+
+  button.stop:hover { border-color: var(--accent); color: var(--text); }
+
+  .status {
+    font-size: 0.75rem;
+    color: var(--text-dim);
+    flex: 1;
+    text-align: right;
+  }
+
+  .status.active { color: var(--accent); }
+
+  canvas {
+    width: 100%;
+    height: 80px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+  }
+
+  .params {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 0.5rem;
+  }
+
+  .param {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 0.5rem 0.6rem;
+  }
+
+  .param-label {
+    font-size: 0.6rem;
+    color: var(--text-dim);
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+  }
+
+  .param-value {
+    font-size: 0.95rem;
+    color: var(--accent);
+    margin-top: 0.15rem;
+  }
+
+  .scale-display {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 0.5rem 0.8rem;
+    font-size: 0.7rem;
+    color: var(--accent2);
+    letter-spacing: 0.05em;
+  }
+
+  @media (max-width: 480px) {
+    .params { grid-template-columns: repeat(2, 1fr); }
+    textarea { height: 150px; }
+  }
+</style>
+</head>
+<body>
+  <h1>Text → Sound</h1>
+
+  <div class="container">
+    <textarea id="input" placeholder="Paste your text here..."></textarea>
+
+    <canvas id="visualizer"></canvas>
+
+    <div class="scale-display" id="scale-info">Scale: —</div>
+
+    <div class="params">
+      <div class="param">
+        <div class="param-label">Key</div>
+        <div class="param-value" id="p-key">—</div>
+      </div>
+      <div class="param">
+        <div class="param-label">BPM</div>
+        <div class="param-value" id="p-bpm">—</div>
+      </div>
+      <div class="param">
+        <div class="param-label">Swing</div>
+        <div class="param-value" id="p-swing">—</div>
+      </div>
+      <div class="param">
+        <div class="param-label">Energy</div>
+        <div class="param-value" id="p-energy">—</div>
+      </div>
+    </div>
+
+    <div class="controls">
+      <button id="btn-play">Generate & Play</button>
+      <button id="btn-stop" class="stop" disabled>Stop</button>
+      <div class="status" id="status">Ready</div>
+    </div>
+  </div>
+
+<script>
+const $ = s => document.querySelector(s);
+
+let audioCtx = null;
+let masterGain = null;
+let nodes = [];
+let timers = [];
+let animId = null;
+let isPlaying = false;
+
+// Musical scales
+const SCALES = {
+  major:      [0, 2, 4, 5, 7, 9, 11],
+  minor:      [0, 2, 3, 5, 7, 8, 10],
+  dorian:     [0, 2, 3, 5, 7, 9, 10],
+  mixolydian: [0, 2, 4, 5, 7, 9, 10],
+  pentatonic: [0, 2, 4, 7, 9],
+  blues:      [0, 3, 5, 6, 7, 10],
+  japanese:   [0, 1, 5, 7, 8],
+  arabic:     [0, 1, 4, 5, 7, 8, 11],
+  hungarian:  [0, 2, 3, 6, 7, 8, 11],
+};
+
+const NOTE_NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+
+function hashStr(s) {
+  let h = 0;
+  for (let i = 0; i < s.length; i++) {
+    h = ((h << 5) - h + s.charCodeAt(i)) | 0;
+  }
+  return Math.abs(h);
+}
+
+function analyzeText(text) {
+  const words = text.trim().split(/\s+/).filter(w => w.length > 0);
+  const sentences = text.split(/[.!?。！？]+/).filter(s => s.trim().length > 0);
+  const paragraphs = text.split(/\n\s*\n/).filter(p => p.trim().length > 0);
+
+  const charFreq = {};
+  for (const c of text.toLowerCase()) {
+    if (c >= 'a' && c <= 'z') charFreq[c] = (charFreq[c] || 0) + 1;
+  }
+
+  const wordLens = words.map(w => w.replace(/[^\u4e00-\u9fff\w]/g, '').length).filter(l => l > 0);
+  const avgWordLen = wordLens.length ? wordLens.reduce((a, b) => a + b, 0) / wordLens.length : 4;
+
+  const sentLens = sentences.map(s => s.split(/\s+/).length);
+  const avgSentLen = sentLens.length ? sentLens.reduce((a, b) => a + b, 0) / sentLens.length : 10;
+
+  const exclamations = (text.match(/[!！]/g) || []).length;
+  const questions = (text.match(/[?？]/g) || []).length;
+  const energy = Math.min(1, (exclamations + questions * 0.5) / Math.max(1, sentences.length) * 3);
+
+  return {
+    totalChars: text.length,
+    totalWords: words.length,
+    totalSentences: sentences.length,
+    totalParagraphs: paragraphs.length,
+    avgWordLen,
+    avgSentLen,
+    energy,
+    charFreq,
+    hash: hashStr(text),
+  };
+}
+
+function textToParams(analysis) {
+  const h = analysis.hash;
+
+  // Pick scale from text characteristics
+  const scaleNames = Object.keys(SCALES);
+  const scaleIdx = h % scaleNames.length;
+  const scaleName = scaleNames[scaleIdx];
+  const scale = SCALES[scaleName];
+
+  // Pick key (root note)
+  const keyIdx = (h >> 4) % 12;
+  const key = NOTE_NAMES[keyIdx];
+
+  // BPM from sentence length (longer sentences = slower)
+  const bpm = Math.round(70 + (20 - Math.min(20, analysis.avgSentLen)) * 3 + (h % 20));
+
+  // Swing from paragraph structure
+  const swing = 0.5 + (analysis.totalParagraphs % 5) * 0.05;
+
+  // Energy from punctuation
+  const energy = 0.3 + analysis.energy * 0.7;
+
+  return { scale, scaleName, key, keyIdx, bpm, swing, energy };
+}
+
+function noteToFreq(note, octave) {
+  const semitones = note - 9 + (octave - 4) * 12; // A4 = 440
+  return 440 * Math.pow(2, semitones / 12);
+}
+
+function createReverb(ctx, duration = 2) {
+  const sr = ctx.sampleRate;
+  const len = sr * duration;
+  const buf = ctx.createBuffer(2, len, sr);
+  for (let ch = 0; ch < 2; ch++) {
+    const d = buf.getChannelData(ch);
+    for (let i = 0; i < len; i++) {
+      d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2.5);
+    }
+  }
+  const conv = ctx.createConvolver();
+  conv.buffer = buf;
+  return conv;
+}
+
+function play(text) {
+  stop();
+
+  const analysis = analyzeText(text);
+  const params = textToParams(analysis);
+
+  $('#p-key').textContent = params.key;
+  $('#p-bpm').textContent = params.bpm;
+  $('#p-swing').textContent = (params.swing * 100).toFixed(0) + '%';
+  $('#p-energy').textContent = (params.energy * 100).toFixed(0) + '%';
+  $('#scale-info').textContent = `Scale: ${params.scaleName} in ${params.key} | ${params.bpm} BPM`;
+
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  masterGain = audioCtx.createGain();
+  masterGain.gain.value = 0.7;
+
+  const analyser = audioCtx.createAnalyser();
+  analyser.fftSize = 2048;
+  masterGain.connect(analyser);
+  analyser.connect(audioCtx.destination);
+
+  // Reverb
+  const reverb = createReverb(audioCtx, 2.5);
+  const reverbGain = audioCtx.createGain();
+  reverbGain.gain.value = 0.2;
+  masterGain.connect(reverb);
+  reverb.connect(reverbGain);
+  reverbGain.connect(audioCtx.destination);
+
+  const beatDur = 60 / params.bpm;
+  const sixteenth = beatDur / 4;
+
+  // === MELODY GENERATOR ===
+  function getScaleNote(degree, octave) {
+    const idx = ((degree % params.scale.length) + params.scale.length) % params.scale.length;
+    const octShift = Math.floor(degree / params.scale.length);
+    return noteToFreq(params.scale[idx], octave + octShift);
+  }
+
+  // Generate melody pattern from text
+  const melodyPattern = [];
+  const patternLen = 16;
+  for (let i = 0; i < patternLen; i++) {
+    const charCode = text.charCodeAt(i % text.length) || 65;
+    const degree = charCode % params.scale.length;
+    const octave = 4 + (charCode % 3);
+    const dur = [0.25, 0.5, 0.5, 1][(charCode >> 2) % 4];
+    const vel = 0.15 + (charCode % 40) / 100;
+    melodyPattern.push({ degree, octave, dur, vel });
+  }
+
+  // === BASS PATTERN ===
+  const bassPattern = [];
+  for (let i = 0; i < 8; i++) {
+    const charCode = text.charCodeAt((i * 7) % text.length) || 65;
+    const degree = charCode % params.scale.length;
+    bassPattern.push({ degree, octave: 2, dur: (i % 2 === 0) ? 0.5 : 0.25 });
+  }
+
+  // === DRUM PATTERN ===
+  // [kick, snare, hihat, open_hh]
+  const drumPatterns = {
+    basic: [
+      [1,0,1,0], [0,0,1,0], [0,1,1,0], [0,0,1,0],
+      [1,0,1,0], [0,0,1,0], [0,1,1,1], [0,0,1,0],
+    ],
+    breakbeat: [
+      [1,0,1,0], [0,0,0,0], [0,1,1,0], [0,0,1,0],
+      [1,0,1,0], [0,0,1,0], [0,1,0,0], [1,0,1,1],
+    ],
+    minimal: [
+      [1,0,1,0], [0,0,0,0], [0,1,1,0], [0,0,0,0],
+      [1,0,1,0], [0,0,0,0], [0,1,1,0], [0,0,1,0],
+    ],
+  };
+  const drumKeys = Object.keys(drumPatterns);
+  const drumPattern = drumPatterns[drumKeys[analysis.hash % drumKeys.length]];
+
+  // === SYNTH DEFINITIONS ===
+
+  // Kick
+  function playKick(time) {
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(150, time);
+    osc.frequency.exponentialRampToValueAtTime(40, time + 0.12);
+    gain.gain.setValueAtTime(0.8, time);
+    gain.gain.exponentialRampToValueAtTime(0.001, time + 0.3);
+    osc.connect(gain);
+    gain.connect(masterGain);
+    osc.start(time);
+    osc.stop(time + 0.3);
+  }
+
+  // Snare (noise burst + tone)
+  function playSnare(time) {
+    const bufferSize = audioCtx.sampleRate * 0.15;
+    const buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < bufferSize; i++) data[i] = Math.random() * 2 - 1;
+
+    const noise = audioCtx.createBufferSource();
+    noise.buffer = buffer;
+    const noiseGain = audioCtx.createGain();
+    const noiseFilter = audioCtx.createBiquadFilter();
+    noiseFilter.type = 'highpass';
+    noiseFilter.frequency.value = 1000;
+    noiseGain.gain.setValueAtTime(0.5, time);
+    noiseGain.gain.exponentialRampToValueAtTime(0.001, time + 0.15);
+    noise.connect(noiseFilter);
+    noiseFilter.connect(noiseGain);
+    noiseGain.connect(masterGain);
+    noise.start(time);
+    noise.stop(time + 0.15);
+
+    const osc = audioCtx.createOscillator();
+    const oscGain = audioCtx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.value = 180;
+    oscGain.gain.setValueAtTime(0.4, time);
+    oscGain.gain.exponentialRampToValueAtTime(0.001, time + 0.08);
+    osc.connect(oscGain);
+    oscGain.connect(masterGain);
+    osc.start(time);
+    osc.stop(time + 0.1);
+  }
+
+  // Hi-hat
+  function playHiHat(time, open = false) {
+    const dur = open ? 0.15 : 0.05;
+    const bufferSize = audioCtx.sampleRate * dur;
+    const buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < bufferSize; i++) data[i] = Math.random() * 2 - 1;
+
+    const noise = audioCtx.createBufferSource();
+    noise.buffer = buffer;
+    const gain = audioCtx.createGain();
+    const filter = audioCtx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.value = 8000;
+    filter.Q.value = 2;
+    gain.gain.setValueAtTime(open ? 0.2 : 0.15, time);
+    gain.gain.exponentialRampToValueAtTime(0.001, time + dur);
+    noise.connect(filter);
+    filter.connect(gain);
+    gain.connect(masterGain);
+    noise.start(time);
+    noise.stop(time + dur);
+  }
+
+  // Melody voice (pluck-like)
+  function playMelodyNote(freq, time, dur, vel) {
+    const osc = audioCtx.createOscillator();
+    const osc2 = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    const filter = audioCtx.createBiquadFilter();
+
+    osc.type = 'sawtooth';
+    osc.frequency.value = freq;
+    osc2.type = 'square';
+    osc2.frequency.value = freq * 1.005; // slight detune
+
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(freq * 6, time);
+    filter.frequency.exponentialRampToValueAtTime(freq * 1.5, time + dur * sixteenth * 4);
+    filter.Q.value = 2;
+
+    gain.gain.setValueAtTime(0, time);
+    gain.gain.linearRampToValueAtTime(vel, time + 0.005);
+    gain.gain.setValueAtTime(vel * 0.7, time + 0.05);
+    gain.gain.exponentialRampToValueAtTime(0.001, time + dur * sixteenth * 4);
+
+    osc.connect(filter);
+    osc2.connect(filter);
+    filter.connect(gain);
+    gain.connect(masterGain);
+    gain.connect(reverb);
+
+    osc.start(time);
+    osc2.start(time);
+    osc.stop(time + dur * sixteenth * 4 + 0.1);
+    osc2.stop(time + dur * sixteenth * 4 + 0.1);
+  }
+
+  // Bass voice
+  function playBassNote(freq, time, dur) {
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    const filter = audioCtx.createBiquadFilter();
+
+    osc.type = 'sawtooth';
+    osc.frequency.value = freq;
+
+    filter.type = 'lowpass';
+    filter.frequency.value = freq * 4;
+    filter.Q.value = 3;
+
+    gain.gain.setValueAtTime(0, time);
+    gain.gain.linearRampToValueAtTime(0.3, time + 0.01);
+    gain.gain.setValueAtTime(0.25, time + 0.05);
+    gain.gain.exponentialRampToValueAtTime(0.001, time + dur * sixteenth * 4);
+
+    osc.connect(filter);
+    filter.connect(gain);
+    gain.connect(masterGain);
+
+    osc.start(time);
+    osc.stop(time + dur * sixteenth * 4 + 0.1);
+  }
+
+  // === SCHEDULER ===
+  let currentStep = 0;
+  let nextNoteTime = audioCtx.currentTime + 0.1;
+  const scheduleAheadTime = 0.1;
+  const lookahead = 25;
+
+  function scheduler() {
+    if (!isPlaying) return;
+
+    while (nextNoteTime < audioCtx.currentTime + scheduleAheadTime) {
+      const stepInBar = currentStep % 16;
+      const beatInBar = Math.floor(stepInBar / 4);
+      const subBeat = stepInBar % 4;
+
+      // Swing offset
+      const swingOffset = (subBeat % 2 === 1) ? sixteenth * (params.swing - 0.5) : 0;
+      const time = nextNoteTime + swingOffset;
+
+      // Drums (8-step pattern, doubled for 16th notes)
+      const drumStep = stepInBar % 8;
+      const drumHit = drumPattern[drumStep];
+      if (drumHit[0]) playKick(time);
+      if (drumHit[1] && subBeat % 4 === 2) playSnare(time);
+      if (drumHit[2]) playHiHat(time, drumHit[3]);
+
+      // Melody (16th notes, pattern repeats)
+      const mel = melodyPattern[stepInBar];
+      if (mel.dur >= 0.5 || subBeat % 2 === 0) {
+        const freq = getScaleNote(mel.degree, mel.octave);
+        playMelodyNote(freq, time, mel.dur, mel.vel * params.energy);
+      }
+
+      // Bass (on beats)
+      if (subBeat % 4 === 0) {
+        const bassStep = Math.floor(stepInBar / 2) % bassPattern.length;
+        const bass = bassPattern[bassStep];
+        const freq = getScaleNote(bass.degree, bass.octave);
+        playBassNote(freq, time, bass.dur);
+      }
+
+      // Advance
+      nextNoteTime += sixteenth;
+      currentStep++;
+    }
+
+    timers.push(setTimeout(scheduler, lookahead));
+  }
+
+  // === AMBIENT LAYER ===
+  // Subtle pad that evolves slowly
+  const padOsc = audioCtx.createOscillator();
+  const padGain = audioCtx.createGain();
+  const padFilter = audioCtx.createBiquadFilter();
+  padOsc.type = 'sine';
+  padOsc.frequency.value = getScaleNote(0, 3) * 0.5;
+  padFilter.type = 'lowpass';
+  padFilter.frequency.value = 400;
+  padGain.gain.value = 0.06;
+  padOsc.connect(padFilter);
+  padFilter.connect(padGain);
+  padGain.connect(masterGain);
+  padGain.connect(reverb);
+  padOsc.start();
+  nodes.push(padOsc);
+
+  // Start
+  isPlaying = true;
+  scheduler();
+
+  $('#btn-play').disabled = true;
+  $('#btn-stop').disabled = false;
+  $('#status').textContent = 'Playing';
+  $('#status').classList.add('active');
+
+  // === VISUALIZATION ===
+  const canvas = $('#visualizer');
+  const ctx2d = canvas.getContext('2d');
+  canvas.width = canvas.offsetWidth * 2;
+  canvas.height = canvas.offsetHeight * 2;
+
+  const bufLen = analyser.frequencyBinCount;
+  const dataArray = new Uint8Array(bufLen);
+  const freqArray = new Uint8Array(bufLen);
+
+  function draw() {
+    animId = requestAnimationFrame(draw);
+
+    analyser.getByteFrequencyData(freqArray);
+    analyser.getByteTimeDomainData(dataArray);
+
+    const bg = getComputedStyle(document.documentElement).getPropertyValue('--surface').trim();
+    const accent2 = getComputedStyle(document.documentElement).getPropertyValue('--accent2').trim();
+
+    ctx2d.fillStyle = bg;
+    ctx2d.fillRect(0, 0, canvas.width, canvas.height);
+
+    // Frequency bars
+    const barCount = 64;
+    const barWidth = canvas.width / barCount;
+    const step = Math.floor(bufLen / barCount);
+
+    for (let i = 0; i < barCount; i++) {
+      const val = freqArray[i * step] / 255;
+      const barH = val * canvas.height * 0.8;
+      const hue = 210 + i * 2;
+      ctx2d.fillStyle = `hsla(${hue}, 70%, 60%, 0.6)`;
+      ctx2d.fillRect(i * barWidth, canvas.height - barH, barWidth - 1, barH);
+    }
+
+    // Waveform overlay
+    ctx2d.lineWidth = 1.5;
+    ctx2d.strokeStyle = accent2;
+    ctx2d.beginPath();
+    const sliceWidth = canvas.width / bufLen;
+    let x = 0;
+    for (let i = 0; i < bufLen; i++) {
+      const v = dataArray[i] / 128.0;
+      const y = (v * canvas.height) / 2;
+      if (i === 0) ctx2d.moveTo(x, y);
+      else ctx2d.lineTo(x, y);
+      x += sliceWidth;
+    }
+    ctx2d.stroke();
+  }
+
+  draw();
+
+  // Cleanup
+  window._cleanup = () => {
+    timers.forEach(t => clearTimeout(t));
+    timers = [];
+    cancelAnimationFrame(animId);
+    nodes.forEach(n => { try { n.stop(); } catch(e) {} });
+    nodes = [];
+    if (audioCtx) audioCtx.close();
+    audioCtx = null;
+  };
+}
+
+function stop() {
+  if (window._cleanup) window._cleanup();
+  isPlaying = false;
+  $('#btn-play').disabled = false;
+  $('#btn-stop').disabled = true;
+  $('#status').textContent = 'Ready';
+  $('#status').classList.remove('active');
+}
+
+$('#btn-play').addEventListener('click', () => {
+  const text = $('#input').value.trim();
+  if (!text) {
+    $('#status').textContent = 'Please enter some text';
+    return;
+  }
+  play(text);
+});
+
+$('#btn-stop').addEventListener('click', stop);
+document.addEventListener('keydown', e => { if (e.key === 'Escape') stop(); });
+</script>
+</body>
+</html>
