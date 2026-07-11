@@ -242,6 +242,136 @@ function hashStr(s) {
   return Math.abs(h);
 }
 
+// === TEXT CHUNKING ===
+// Split by paragraph → sentence → char count fallback
+function splitTextIntoChunks(text, maxChars = 800, maxSentences = 8) {
+  const trimmed = text.trim();
+  if (!trimmed) return [];
+
+  // Step 1: Split by paragraphs (double newline)
+  let paragraphs = trimmed.split(/\n\s*\n/).filter(p => p.trim().length > 0);
+
+  // Step 2: Merge short paragraphs (< 80 chars) into neighbors
+  const merged = [];
+  for (const para of paragraphs) {
+    const p = para.trim();
+    if (p.length < 80 && merged.length > 0) {
+      // Merge with previous paragraph
+      merged[merged.length - 1] += '\n' + p;
+    } else {
+      merged.push(p);
+    }
+  }
+
+  // Step 3: If any paragraph is too long, split by sentences
+  let chunks = [];
+  for (const para of merged) {
+    if (para.length <= maxChars) {
+      chunks.push(para);
+      continue;
+    }
+    // Split by sentences
+    const sentences = para.split(/(?<=[.!?。！？])\s*/).filter(s => s.trim().length > 0);
+    let buf = '';
+    let sentCount = 0;
+    for (const sent of sentences) {
+      if (buf.length + sent.length > maxChars || sentCount >= maxSentences) {
+        if (buf) chunks.push(buf.trim());
+        buf = sent;
+        sentCount = 1;
+      } else {
+        buf += (buf ? ' ' : '') + sent;
+        sentCount++;
+      }
+    }
+    if (buf) chunks.push(buf.trim());
+  }
+
+  // Step 4: Final fallback - split by char count
+  const finalChunks = [];
+  for (const chunk of chunks) {
+    if (chunk.length <= maxChars) {
+      finalChunks.push(chunk);
+      continue;
+    }
+    for (let i = 0; i < chunk.length; i += maxChars) {
+      finalChunks.push(chunk.slice(i, i + maxChars).trim());
+    }
+  }
+
+  return finalChunks.filter(c => c.length > 0);
+}
+
+// === PER-CHUNK PARAMETER GENERATION ===
+function generateChunkParams(chunk, seed) {
+  const h = hashStr(chunk + seed);
+
+  const scaleNames = Object.keys(SCALES);
+  const scaleIdx = h % scaleNames.length;
+  const scaleName = scaleNames[scaleIdx];
+  const scale = SCALES[scaleName];
+
+  const keyIdx = (h >> 4) % 12;
+  const key = NOTE_NAMES[keyIdx];
+
+  const words = chunk.trim().split(/\s+/).filter(w => w.length > 0);
+  const sentences = chunk.split(/[.!?。！？]+/).filter(s => s.trim().length > 0);
+  const avgSentLen = sentences.length ? sentences.reduce((a, s) => a + s.split(/\s+/).length, 0) / sentences.length : 10;
+
+  // Multi-factor energy calculation
+  const exclamations = (chunk.match(/[!！]/g) || []).length;
+  const questions = (chunk.match(/[?？]/g) || []).length;
+  const punctuationEnergy = Math.min(1, (exclamations + questions * 0.5) / Math.max(1, sentences.length) * 3);
+
+  // Word diversity (unique words / total words) - more diverse = more energetic
+  const uniqueWords = new Set(words.map(w => w.toLowerCase()));
+  const wordDiversity = words.length > 0 ? uniqueWords.size / words.length : 0.5;
+
+  // Sentence length variation - more varied = more dynamic
+  const sentLens = sentences.map(s => s.split(/\s+/).length);
+  const sentVariance = sentLens.length > 1
+    ? Math.sqrt(sentLens.reduce((a, l) => a + Math.pow(l - avgSentLen, 2), 0) / sentLens.length) / Math.max(1, avgSentLen)
+    : 0;
+
+  // Character density (non-space chars / total length)
+  const charDensity = chunk.replace(/\s/g, '').length / Math.max(1, chunk.length);
+
+  // Hash-based randomness for this specific chunk
+  const chunkRandom = ((h >> 12) & 0xFF) / 255;
+
+  // Combine factors: punctuation (30%) + diversity (25%) + variance (25%) + density (10%) + random (10%)
+  const rawEnergy = punctuationEnergy * 0.3
+    + wordDiversity * 0.25
+    + Math.min(1, sentVariance * 2) * 0.25
+    + charDensity * 0.1
+    + chunkRandom * 0.1;
+
+  // Map to 0.15-0.95 range for more variation
+  const energyVal = 0.15 + Math.min(0.8, rawEnergy) * 0.8;
+
+  // BPM: more varied based on content characteristics
+  const sentSpeed = Math.min(1, avgSentLen / 20); // longer sentences = slower
+  const bpm = Math.round(65 + (1 - sentSpeed) * 40 + (h % 25));
+
+  // Swing: varies with text structure
+  const swing = 0.45 + ((h >> 8) % 6) * 0.06;
+
+  const drumKeys = Object.keys({ basic: 1, breakbeat: 1, minimal: 1 });
+  const drumIdx = h % drumKeys.length;
+
+  // Melody density: how many notes per bar (4-12)
+  const melodyDensity = 4 + Math.floor(chunkRandom * 8);
+
+  // Octave range: which octaves to use for melody (4-6)
+  const octaveBase = 3 + ((h >> 16) % 3);
+
+  return {
+    scale, scaleName, key, keyIdx, bpm, swing, energy: energyVal,
+    drumIdx, hash: h, words: words.length, sentences: sentences.length,
+    melodyDensity, octaveBase,
+  };
+}
+
 function analyzeText(text) {
   const words = text.trim().split(/\s+/).filter(w => w.length > 0);
   const sentences = text.split(/[.!?。！？]+/).filter(s => s.trim().length > 0);
@@ -278,23 +408,16 @@ function analyzeText(text) {
 function textToParams(analysis) {
   const h = analysis.hash;
 
-  // Pick scale from text characteristics
   const scaleNames = Object.keys(SCALES);
   const scaleIdx = h % scaleNames.length;
   const scaleName = scaleNames[scaleIdx];
   const scale = SCALES[scaleName];
 
-  // Pick key (root note)
   const keyIdx = (h >> 4) % 12;
   const key = NOTE_NAMES[keyIdx];
 
-  // BPM from sentence length (longer sentences = slower)
   const bpm = Math.round(70 + (20 - Math.min(20, analysis.avgSentLen)) * 3 + (h % 20));
-
-  // Swing from paragraph structure
   const swing = 0.5 + (analysis.totalParagraphs % 5) * 0.05;
-
-  // Energy from punctuation
   const energy = 0.3 + analysis.energy * 0.7;
 
   return { scale, scaleName, key, keyIdx, bpm, swing, energy };
@@ -323,14 +446,72 @@ function createReverb(ctx, duration = 2) {
 function play(text) {
   stop();
 
-  const analysis = analyzeText(text);
-  const params = textToParams(analysis);
+  // === TEXT CHUNKING ===
+  const chunks = splitTextIntoChunks(text, 800, 8);
+  if (chunks.length === 0) {
+    $('#status').textContent = 'No text to play';
+    return;
+  }
 
-  $('#p-key').textContent = params.key;
-  $('#p-bpm').textContent = params.bpm;
-  $('#p-swing').textContent = (params.swing * 100).toFixed(0) + '%';
-  $('#p-energy').textContent = (params.energy * 100).toFixed(0) + '%';
-  $('#scale-info').textContent = `Scale: ${params.scaleName} in ${params.key} | ${params.bpm} BPM`;
+  // Generate params for each chunk
+  let chunkParamsList = chunks.map((c, i) => generateChunkParams(c, i));
+  let chunkIdx = 0;
+  let rotationOffset = 0;
+
+  // Current active params (start with first chunk)
+  let current = { ...chunkParamsList[0] };
+  let next = null;
+  let transitioning = false;
+  let transitionProgress = 0;
+  let transitionBeats = 2; // bars to transition over (dynamic)
+
+  function displayParams(p) {
+    $('#p-key').textContent = p.key;
+    $('#p-bpm').textContent = p.bpm;
+    $('#p-swing').textContent = (p.swing * 100).toFixed(0) + '%';
+    $('#p-energy').textContent = (p.energy * 100).toFixed(0) + '%';
+    const chunkText = chunks[chunkIdx % chunks.length];
+    const chunkLen = chunkText.length;
+    $('#scale-info').textContent = `Scale: ${p.scaleName} in ${p.key} | ${p.bpm} BPM | Chunk ${chunkIdx + 1}/${chunks.length} (${chunkLen} chars)`;
+  }
+
+  displayParams(current);
+
+  // === CHUNK TRANSITION ===
+  function advanceChunk() {
+    chunkIdx++;
+    if (chunkIdx >= chunkParamsList.length) {
+      if (chunkParamsList.length <= 1) {
+        // Only 1 chunk: re-randomize and loop
+        chunkIdx = 0;
+        rotationOffset++;
+        chunkParamsList[0] = generateChunkParams(chunks[0], rotationOffset * 100);
+      } else {
+        // Rotate: move last 2 chunks to front
+        const rotN = Math.min(2, chunkParamsList.length);
+        const tail = chunkParamsList.splice(-rotN);
+        chunkParamsList = tail.concat(chunkParamsList);
+        chunkIdx = rotN;
+        rotationOffset++;
+        chunkParamsList = chunkParamsList.map((p, i) => {
+          if (Math.random() < 0.3) {
+            return generateChunkParams(chunks[i % chunks.length], rotationOffset * 100 + i);
+          }
+          return p;
+        });
+      }
+    }
+    // Update beats for new chunk's text length
+    const nextChunkText = chunks[chunkIdx % chunks.length];
+    beatsPerChunk = getBeatsForChunk(nextChunkText);
+    // Transition proportional: min 2 bars, max 6 bars
+    transitionBeats = Math.max(2, Math.min(6, Math.round(beatsPerChunk / 8)));
+    next = { ...chunkParamsList[chunkIdx % chunkParamsList.length] };
+    transitioning = true;
+    transitionProgress = 0;
+    // Update display immediately
+    displayParams(next);
+  }
 
   audioCtx = new (window.AudioContext || window.webkitAudioContext)();
   masterGain = audioCtx.createGain();
@@ -349,54 +530,13 @@ function play(text) {
   reverb.connect(reverbGain);
   reverbGain.connect(audioCtx.destination);
 
-  const beatDur = 60 / params.bpm;
-  const sixteenth = beatDur / 4;
-
   // === MELODY GENERATOR ===
-  function getScaleNote(degree, octave) {
-    const idx = ((degree % params.scale.length) + params.scale.length) % params.scale.length;
-    const octShift = Math.floor(degree / params.scale.length);
-    return noteToFreq(params.scale[idx], octave + octShift);
+  function getScaleNote(degree, octave, scale) {
+    scale = scale || current.scale;
+    const idx = ((degree % scale.length) + scale.length) % scale.length;
+    const octShift = Math.floor(degree / scale.length);
+    return noteToFreq(scale[idx], octave + octShift);
   }
-
-  // Generate melody pattern from text
-  const melodyPattern = [];
-  const patternLen = 16;
-  for (let i = 0; i < patternLen; i++) {
-    const charCode = text.charCodeAt(i % text.length) || 65;
-    const degree = charCode % params.scale.length;
-    const octave = 4 + (charCode % 3);
-    const dur = [0.25, 0.5, 0.5, 1][(charCode >> 2) % 4];
-    const vel = 0.15 + (charCode % 40) / 100;
-    melodyPattern.push({ degree, octave, dur, vel });
-  }
-
-  // === BASS PATTERN ===
-  const bassPattern = [];
-  for (let i = 0; i < 8; i++) {
-    const charCode = text.charCodeAt((i * 7) % text.length) || 65;
-    const degree = charCode % params.scale.length;
-    bassPattern.push({ degree, octave: 2, dur: (i % 2 === 0) ? 0.5 : 0.25 });
-  }
-
-  // === DRUM PATTERN ===
-  // [kick, snare, hihat, open_hh]
-  const drumPatterns = {
-    basic: [
-      [1,0,1,0], [0,0,1,0], [0,1,1,0], [0,0,1,0],
-      [1,0,1,0], [0,0,1,0], [0,1,1,1], [0,0,1,0],
-    ],
-    breakbeat: [
-      [1,0,1,0], [0,0,0,0], [0,1,1,0], [0,0,1,0],
-      [1,0,1,0], [0,0,1,0], [0,1,0,0], [1,0,1,1],
-    ],
-    minimal: [
-      [1,0,1,0], [0,0,0,0], [0,1,1,0], [0,0,0,0],
-      [1,0,1,0], [0,0,0,0], [0,1,1,0], [0,0,1,0],
-    ],
-  };
-  const drumKeys = Object.keys(drumPatterns);
-  const drumPattern = drumPatterns[drumKeys[analysis.hash % drumKeys.length]];
 
   // === SYNTH DEFINITIONS ===
 
@@ -473,7 +613,7 @@ function play(text) {
   }
 
   // Melody voice (pluck-like)
-  function playMelodyNote(freq, time, dur, vel) {
+  function playMelodyNote(freq, time, dur, vel, sixteenth) {
     const osc = audioCtx.createOscillator();
     const osc2 = audioCtx.createOscillator();
     const gain = audioCtx.createGain();
@@ -507,7 +647,7 @@ function play(text) {
   }
 
   // Bass voice
-  function playBassNote(freq, time, dur) {
+  function playBassNote(freq, time, dur, sixteenth) {
     const osc = audioCtx.createOscillator();
     const gain = audioCtx.createGain();
     const filter = audioCtx.createBiquadFilter();
@@ -534,47 +674,180 @@ function play(text) {
 
   // === SCHEDULER ===
   let currentStep = 0;
+  let beatCount = 0;
+  // Dynamic beats per chunk based on text length: short text = fewer beats
+  function getBeatsForChunk(chunkText) {
+    const len = chunkText.length;
+    // Scale: 200 chars = 16 beats, 800 chars = 64 beats, cap at 96
+    return Math.max(16, Math.min(96, Math.round(len / 800 * 64)));
+  }
+  let beatsPerChunk = getBeatsForChunk(chunks[0]);
   let nextNoteTime = audioCtx.currentTime + 0.1;
   const scheduleAheadTime = 0.1;
   const lookahead = 25;
+
+  // Melody/bass/drum patterns for current chunk
+  function makeMelodyPattern(params, text) {
+    const pattern = [];
+    const density = params.melodyDensity || 8;
+    const octaveBase = params.octaveBase || 4;
+
+    // Ensure at least some notes play - minimum 8 notes in 16 steps
+    const minNotes = Math.max(8, Math.floor(density * 1.5));
+    let noteCount = 0;
+
+    for (let i = 0; i < 16; i++) {
+      const charCode = text.charCodeAt(i % text.length) || 65;
+      const degree = charCode % params.scale.length;
+
+      // First beat and every 4th beat always play
+      const forceNote = i % 4 === 0;
+      const noteProbability = Math.max(0.6, density / 12);
+
+      if (!forceNote && noteCount >= minNotes && Math.random() > noteProbability) {
+        pattern.push({ degree, octave: octaveBase, dur: 0, vel: 0 }); // rest
+        continue;
+      }
+
+      const octave = octaveBase + (charCode % 3);
+      // More varied durations
+      const durOptions = density > 8
+        ? [0.25, 0.25, 0.5, 0.5]
+        : [0.5, 0.5, 0.75, 1.0];
+      const dur = durOptions[(charCode >> 2) % 4];
+
+      // Velocity varies with position and energy
+      const vel = 0.15 + (charCode % 50) / 100 + (i % 4 === 0 ? 0.1 : 0);
+      pattern.push({ degree, octave, dur, vel: Math.min(0.5, vel) });
+      noteCount++;
+    }
+    return pattern;
+  }
+
+  function makeBassPattern(params, text) {
+    const pattern = [];
+    const isHighEnergy = params.energy > 0.6;
+
+    for (let i = 0; i < 8; i++) {
+      const charCode = text.charCodeAt((i * 7) % text.length) || 65;
+      const degree = charCode % params.scale.length;
+
+      let dur;
+      if (isHighEnergy) {
+        dur = (i % 3 === 0) ? 0.5 : 0.25;
+      } else {
+        dur = (i % 2 === 0) ? 0.5 : 0.25;
+      }
+
+      pattern.push({ degree, octave: 2, dur });
+    }
+    return pattern;
+  }
+
+  const drumPatternsList = [
+    [ // basic
+      [1,0,1,0], [0,0,1,0], [0,1,1,0], [0,0,1,0],
+      [1,0,1,0], [0,0,1,0], [0,1,1,1], [0,0,1,0],
+    ],
+    [ // breakbeat
+      [1,0,1,0], [0,0,0,0], [0,1,1,0], [0,0,1,0],
+      [1,0,1,0], [0,0,1,0], [0,1,0,0], [1,0,1,1],
+    ],
+    [ // minimal
+      [1,0,1,0], [0,0,0,0], [0,1,1,0], [0,0,0,0],
+      [1,0,1,0], [0,0,0,0], [0,1,1,0], [0,0,1,0],
+    ],
+  ];
+
+  let melodyPattern = makeMelodyPattern(current, text);
+  let bassPattern = makeBassPattern(current, text);
+  let drumPattern = drumPatternsList[current.drumIdx];
 
   function scheduler() {
     if (!isPlaying) return;
 
     while (nextNoteTime < audioCtx.currentTime + scheduleAheadTime) {
       const stepInBar = currentStep % 16;
-      const beatInBar = Math.floor(stepInBar / 4);
       const subBeat = stepInBar % 4;
 
+      // === TRANSITION LOGIC ===
+      if (transitioning) {
+        transitionProgress += 1 / (transitionBeats * 4); // per 16th note
+        if (transitionProgress >= 1) {
+          transitionProgress = 1;
+          transitioning = false;
+          current = { ...next };
+          next = null;
+          melodyPattern = makeMelodyPattern(current, chunks[chunkIdx % chunks.length]);
+          bassPattern = makeBassPattern(current, chunks[chunkIdx % chunks.length]);
+          drumPattern = drumPatternsList[current.drumIdx];
+          displayParams(current);
+        } else {
+          // Lerp params
+          const t = transitionProgress;
+          const ease = t * t * (3 - 2 * t); // smoothstep
+          const lerped = {
+            ...current,
+            bpm: Math.round(current.bpm + (next.bpm - current.bpm) * ease),
+            swing: current.swing + (next.swing - current.swing) * ease,
+            energy: current.energy + (next.energy - current.energy) * ease,
+            keyIdx: ease > 0.5 ? next.keyIdx : current.keyIdx,
+            key: ease > 0.5 ? next.key : current.key,
+            scale: ease > 0.5 ? next.scale : current.scale,
+            scaleName: ease > 0.5 ? next.scaleName : current.scaleName,
+          };
+          displayParams(lerped);
+          // Use lerped energy for this step
+          var stepEnergy = lerped.energy;
+          var stepSwing = lerped.swing;
+          var stepBpm = lerped.bpm;
+        }
+      }
+
+      if (!transitioning) {
+        var stepEnergy = current.energy;
+        var stepSwing = current.swing;
+        var stepBpm = current.bpm;
+      }
+
+      const sixteenth = 60 / stepBpm / 4;
+
       // Swing offset
-      const swingOffset = (subBeat % 2 === 1) ? sixteenth * (params.swing - 0.5) : 0;
+      const swingOffset = (subBeat % 2 === 1) ? sixteenth * (stepSwing - 0.5) : 0;
       const time = nextNoteTime + swingOffset;
 
-      // Drums (8-step pattern, doubled for 16th notes)
+      // Drums
       const drumStep = stepInBar % 8;
       const drumHit = drumPattern[drumStep];
       if (drumHit[0]) playKick(time);
       if (drumHit[1] && subBeat % 4 === 2) playSnare(time);
       if (drumHit[2]) playHiHat(time, drumHit[3]);
 
-      // Melody (16th notes, pattern repeats)
+      // Melody
       const mel = melodyPattern[stepInBar];
       if (mel.dur >= 0.5 || subBeat % 2 === 0) {
         const freq = getScaleNote(mel.degree, mel.octave);
-        playMelodyNote(freq, time, mel.dur, mel.vel * params.energy);
+        playMelodyNote(freq, time, mel.dur, mel.vel * stepEnergy, sixteenth);
       }
 
-      // Bass (on beats)
+      // Bass
       if (subBeat % 4 === 0) {
         const bassStep = Math.floor(stepInBar / 2) % bassPattern.length;
-        const bass = bassPattern[bassStep];
-        const freq = getScaleNote(bass.degree, bass.octave);
-        playBassNote(freq, time, bass.dur);
+        const b = bassPattern[bassStep];
+        const freq = getScaleNote(b.degree, b.octave);
+        playBassNote(freq, time, b.dur, sixteenth);
       }
 
       // Advance
       nextNoteTime += sixteenth;
       currentStep++;
+      beatCount++;
+
+      // Check if chunk duration is up
+      if (beatCount >= beatsPerChunk && !transitioning) {
+        beatCount = 0;
+        advanceChunk();
+      }
     }
 
     timers.push(setTimeout(scheduler, lookahead));
